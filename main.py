@@ -874,6 +874,9 @@ class UIHandler(BaseHTTPRequestHandler):
         if path == "/" or path == "/index.html":
             self._send(200, PAGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if path == "/healthz" or path == "/health":
+            self._json(200, {"ok": True})
+            return
         if path == "/api/accounts":
             self._json(200, {"ok": True, "accounts": [public_view(a) for a in STORE.all()]})
             return
@@ -953,11 +956,13 @@ class UIHandler(BaseHTTPRequestHandler):
 
 
 def cmd_ui(args) -> None:
-    host = args.host
-    port = args.port
+    env_port = os.environ.get("PORT")
+    host = args.host or os.environ.get("HOST") or ("0.0.0.0" if env_port else "127.0.0.1")
+    port = args.port or int(env_port or 8686)
     srv = ThreadingHTTPServer((host, port), UIHandler)
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{port}"
     print(f"Giao diện chạy tại: {url}")
+    print(f"Đang lắng nghe trên {host}:{port}")
     print("Nhấn Ctrl+C để tắt.")
     try:
         srv.serve_forever()
@@ -983,11 +988,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "mb-capcha-ocr", "ddddocr", "manual"],
     )
 
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("ui", help="mở giao diện web thêm/quản lý tài khoản")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8686)
+    s.add_argument("--host", default=None, help="mặc định 127.0.0.1 (có PORT thì 0.0.0.0)")
+    s.add_argument("--port", type=int, default=None, help="mặc định 8686 hoặc $PORT")
     s.set_defaults(func=cmd_ui)
 
     s = sub.add_parser("add", help="thêm tài khoản")
@@ -1027,7 +1032,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     p = build_parser()
-    args = p.parse_args()
+    argv = sys.argv[1:]
+    if not argv:
+        # Chạy không kèm lệnh (vd. Render: `python main.py`) -> mở web UI
+        argv = ["ui"]
+    args = p.parse_args(argv)
+    if not hasattr(args, "func"):
+        args = p.parse_args(["ui"])
     args.func(args)
 
 
