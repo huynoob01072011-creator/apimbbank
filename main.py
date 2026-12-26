@@ -10,14 +10,17 @@ Cách dùng:
   2) Server: python main.py --serve 8080
      GET  /health
      GET  /tables
+     GET  /api/taixiu/sunwin   (15 phiên gần nhất, mới nhất đứng đầu)
+     GET  /api/sicbo/sunwin    (15 phiên gần nhất, mới nhất đứng đầu)
      GET  /history?table=305&limit=100
      GET  /all?limit=100
-     (thêm &refresh=1 để bỏ qua cache)
+     (thêm ?limit=15 hoặc &refresh=1 để đổi số phiên / bỏ qua cache)
 
 Phụ thuộc: pip install websockets
 """
 
 import argparse
+import asyncio
 import concurrent.futures
 import gzip
 import hashlib
@@ -36,10 +39,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlparse
 
 try:
-    import asyncio
     import websockets
 except ImportError:  # pragma: no cover
-    import asyncio  # noqa: F811
     websockets = None
 
 try:
@@ -81,6 +82,9 @@ HSK = os.environ.get("SUNWIN_HSK", "domaytimduocday")
 LOGIN_URL = os.environ.get("SUNWIN_LOGIN_URL", "https://api.azhkthg1.net/id")
 WS_ORIGIN = os.environ.get("SUNWIN_WS_ORIGIN", "https://web.sun.fun")
 DEFAULT_TIMEOUT = _env_float("SUNWIN_TIMEOUT", 12.0)
+TAIXIU_TABLE_ID = _env_int("SUNWIN_TAIXIU_TABLE", 305)
+SICBO_TABLE_ID = _env_int("SUNWIN_SICBO_TABLE", 311)
+DEFAULT_API_LIMIT = max(1, _env_int("SUNWIN_API_LIMIT", 15))
 
 # Các bàn có lịch sử phiên qua WebSocket "Livestream"
 TABLES = {
@@ -726,6 +730,48 @@ def _parse_bool_param(q: dict, name: str) -> bool:
     return raw_list[0].strip().lower() in ("1", "true", "yes")
 
 
+def _format_simple_sessions(res: dict, limit: int = DEFAULT_API_LIMIT) -> list:
+    """Chuyển dữ liệu lịch sử sang mảng JSON rút gọn, mới nhất đứng đầu."""
+    sessions = res.get("sessions") if isinstance(res, dict) else []
+    if not isinstance(sessions, list):
+        return []
+    recent = list(reversed(sessions[-limit:])) if limit > 0 else list(reversed(sessions))
+    out = []
+    for it in recent:
+        if not isinstance(it, dict):
+            continue
+        phien = it.get("sessionId")
+        try:
+            phien = int(phien)
+        except (TypeError, ValueError):
+            pass
+        parsed = it.get("parsed") if isinstance(it.get("parsed"), dict) else {}
+        dice = parsed.get("dice")
+        if isinstance(dice, list) and len(dice) == 3:
+            total = parsed.get("sum")
+            if total is None:
+                total = sum(dice)
+            ket_qua = "Tài" if total >= 11 else "Xỉu"
+            xuc_xac = f"{dice[0]} + {dice[1]} + {dice[2]} = {total}"
+        else:
+            raw_res = parsed.get("result") or ""
+            if raw_res == "TÀI":
+                ket_qua = "Tài"
+            elif raw_res == "XỈU":
+                ket_qua = "Xỉu"
+            else:
+                ket_qua = str(raw_res)
+            xuc_xac = str(it.get("resultRaw") if it.get("resultRaw") is not None else "")
+        out.append(
+            {
+                "ket_qua": ket_qua,
+                "phien": phien,
+                "xuc_xac": xuc_xac,
+            }
+        )
+    return out
+
+
 class ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -738,7 +784,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _json(self, obj, code: int = 200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # ensure_ascii=False giữ nguyên tiếng Việt "Tài", "Xỉu" thay vì \u00e0 / \u1ec9
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -761,13 +808,22 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_HEAD(self):
-        u = urlparse(self.path)
+        path = urlparse(self.path).path.rstrip("/") or "/"
         try:
-            if u.path == "/favicon.ico":
+            if path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
                 return
-            code = 200 if u.path in ("/", "/health", "/tables", "/history", "/all") else 404
+            ok_paths = (
+                "/",
+                "/health",
+                "/tables",
+                "/history",
+                "/all",
+                "/api/taixiu/sunwin",
+                "/api/sicbo/sunwin",
+            )
+            code = 200 if path in ok_paths else 404
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._send_cors_headers()
@@ -777,13 +833,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        path = u.path.rstrip("/") or "/"
         q = parse_qs(u.query)
         try:
-            if u.path == "/favicon.ico":
+            if path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
                 return
-            if u.path == "/health":
+            if path == "/health":
                 return self._json(
                     {
                         "status": "ok",
@@ -792,7 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                         "hasSession": SESSION is not None,
                     }
                 )
-            if u.path in ("/tables", "/"):
+            if path in ("/tables", "/"):
                 return self._json(
                     {
                         "tables": [
@@ -801,7 +858,23 @@ class Handler(BaseHTTPRequestHandler):
                         ]
                     }
                 )
-            if u.path == "/history":
+            if path in ("/api/taixiu/sunwin", "/api/sicbo/sunwin"):
+                tid = TAIXIU_TABLE_ID if path == "/api/taixiu/sunwin" else SICBO_TABLE_ID
+                if tid not in TABLES:
+                    return self._json(
+                        {"error": f"Không hỗ trợ bàn {tid}", "tables": sorted(TABLES)},
+                        404,
+                    )
+                limit = _parse_int_param(q, "limit", DEFAULT_API_LIMIT, min_value=1)
+                refresh = _parse_bool_param(q, "refresh")
+                full = cached(
+                    ("h", tid),
+                    lambda: get_history(get_session(), tid, timeout=SERVER_TIMEOUT),
+                    force_refresh=refresh,
+                    is_cacheable=lambda v: "error" not in v,
+                )
+                return self._json(_format_simple_sessions(full, limit=limit))
+            if path == "/history":
                 tid = _parse_int_param(q, "table", 305)
                 if tid not in TABLES:
                     return self._json(
@@ -817,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
                     is_cacheable=lambda v: "error" not in v,
                 )
                 return self._json(_slice_result(full, limit))
-            if u.path == "/all":
+            if path == "/all":
                 limit = _parse_int_param(q, "limit", 200, min_value=1)
                 refresh = _parse_bool_param(q, "refresh")
                 full = cached(
@@ -831,7 +904,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(
                 {
                     "error": "not found",
-                    "paths": ["/health", "/tables", "/history?table=305&limit=100", "/all?limit=100"],
+                    "paths": [
+                        "/health",
+                        "/tables",
+                        "/api/taixiu/sunwin",
+                        "/api/sicbo/sunwin",
+                        "/history?table=305&limit=100",
+                        "/all?limit=100",
+                    ],
                 },
                 404,
             )
@@ -860,7 +940,7 @@ def _prelogin_bg():
 def serve(port: int = 8080, host: str = "0.0.0.0", prelogin: bool = False):
     httpd = ReusableHTTPServer((host, port), Handler)
     print(
-        f"API server: http://{host}:{port}  (/health, /tables, /history?table=305, /all)",
+        f"API server: http://{host}:{port}  (/health, /api/taixiu/sunwin, /api/sicbo/sunwin, /tables, /history, /all)",
         flush=True,
     )
     if prelogin and websockets is not None and USERNAME and PASSWORD:
