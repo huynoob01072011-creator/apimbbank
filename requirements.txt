@@ -1,1 +1,2 @@
-websockets>=12
+websockets>=16.0,<18
+certifi>=2026.10.23
