@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Sunwin API - lấy lịch sử phiên (session history) của tất cả các bàn.
+SunWin API - tách lịch sử game thường khỏi các luồng livestream.
+Không giả mạo dữ liệu khi chưa có endpoint lịch sử game thường đã xác minh.
 
 Cách dùng:
   1) CLI:    python main.py --all
@@ -10,8 +11,8 @@ Cách dùng:
   2) Server: python main.py --serve 8080
      GET  /health
      GET  /tables
-     GET  /api/taixiu/sunwin   (15 phiên gần nhất, mới nhất đứng đầu)
-     GET  /api/sicbo/sunwin    (15 phiên gần nhất, mới nhất đứng đầu)
+     GET  /api/taixiu/sunwin   (game thường; chỉ hoạt động khi tích hợp endpoint chính thức)
+     GET  /api/sicbo/sunwin    (SicBo Tài Phú; chỉ hoạt động khi tích hợp endpoint chính thức)
      GET  /history?table=305&limit=100
      GET  /all?limit=100
      (thêm ?limit=15 hoặc &refresh=1 để đổi số phiên / bỏ qua cache)
@@ -73,7 +74,7 @@ def _env_float(name: str, default: float) -> float:
 # ---------------------------------------------------------------------------
 # Cấu hình (có thể override bằng biến môi trường)
 # ---------------------------------------------------------------------------
-USERNAME = os.environ.get("SUNWIN_USER", "HuyDaiXuSunWin")
+USERNAME = os.environ.get("SUNWIN_USER", "HuyDaiXuSunWin").strip()
 PASSWORD = os.environ.get("SUNWIN_PASS", "Nguyenvangiahuy123")
 
 BRAND = os.environ.get("SUNWIN_BRAND", "sun.win")
@@ -82,14 +83,22 @@ HSK = os.environ.get("SUNWIN_HSK", "domaytimduocday")
 LOGIN_URL = os.environ.get("SUNWIN_LOGIN_URL", "https://api.azhkthg1.net/id")
 WS_ORIGIN = os.environ.get("SUNWIN_WS_ORIGIN", "https://web.sun.fun")
 DEFAULT_TIMEOUT = _env_float("SUNWIN_TIMEOUT", 12.0)
-TAIXIU_TABLE_ID = _env_int("SUNWIN_TAIXIU_TABLE", 305)
-SICBO_TABLE_ID = _env_int("SUNWIN_SICBO_TABLE", 311)
+TAIXIU_TABLE_ID = _env_int("SUNWIN_TAIXIU_GAME_ID", 100)
+SICBO_TABLE_ID = _env_int("SUNWIN_SICBO_GAME_ID", 407)
 DEFAULT_API_LIMIT = max(1, _env_int("SUNWIN_API_LIMIT", 15))
 
-# Các bàn có lịch sử phiên qua WebSocket "Livestream"
+# Các game thường nhận diện từ swebv363.json.
+# Đây là gameID, KHÔNG phải roomID/tableID của WebSocket livestream.
+REGULAR_GAMES = {
+    100: {"name": "Tài Xỉu thường", "key": "taixiu", "history_ready": False},
+    407: {"name": "SicBo Tài Phú (cần xác minh gameID)", "key": "sicbo", "history_ready": False},
+}
+
+# Các bàn có lịch sử phiên qua WebSocket livestream. Không dùng các ID này
+# làm nguồn dữ liệu cho Tài Xỉu thường hoặc SicBo Tài Phú.
 TABLES = {
     305: {
-        "name": "Tài Xỉu",
+        "name": "Tài Xỉu Livestream",
         "ws": "wss://ws-taixiu-ls.azhkthg1.com/websocket",
         "plugin": "TaiXiuLivestreamPlugin",
         "type": "dice",
@@ -101,7 +110,7 @@ TABLES = {
         "type": "xocdia",
     },
     311: {
-        "name": "SicBo 88",
+        "name": "SicBo 88 Livestream",
         "ws": "wss://livecasino.azhkthg1.com/websocket-sicbo88",
         "plugin": "Sicbo88Plugin",
         "type": "dice",
@@ -815,13 +824,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             ok_paths = (
-                "/",
-                "/health",
-                "/tables",
-                "/history",
-                "/all",
-                "/api/taixiu/sunwin",
-                "/api/sicbo/sunwin",
+                "/", "/health", "/tables", "/history", "/all",
+                "/api/taixiu/sunwin", "/api/sicbo/sunwin",
+                "/api/taixiu/history", "/api/sicbo/history",
             )
             code = 200 if path in ok_paths else 404
             self.send_response(code)
@@ -844,36 +849,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(
                     {
                         "status": "ok",
-                        "tables": len(TABLES),
+                        "livestreamTables": len(TABLES),
+                        "regularGames": REGULAR_GAMES,
                         "websocketsInstalled": websockets is not None,
+                        "hasCredentials": bool(USERNAME and PASSWORD),
                         "hasSession": SESSION is not None,
                     }
                 )
             if path in ("/tables", "/"):
                 return self._json(
                     {
-                        "tables": [
+                        "regularGames": [
+                            {"gameId": k, **v, "status": "endpoint_chua_xac_minh"}
+                            for k, v in REGULAR_GAMES.items()
+                        ],
+                        "livestreamTables": [
                             {"tableId": k, "name": v["name"], "plugin": v["plugin"]}
                             for k, v in TABLES.items()
-                        ]
+                        ],
                     }
                 )
-            if path in ("/api/taixiu/sunwin", "/api/sicbo/sunwin"):
-                tid = TAIXIU_TABLE_ID if path == "/api/taixiu/sunwin" else SICBO_TABLE_ID
-                if tid not in TABLES:
-                    return self._json(
-                        {"error": f"Không hỗ trợ bàn {tid}", "tables": sorted(TABLES)},
-                        404,
-                    )
-                limit = _parse_int_param(q, "limit", DEFAULT_API_LIMIT, min_value=1)
-                refresh = _parse_bool_param(q, "refresh")
-                full = cached(
-                    ("h", tid),
-                    lambda: get_history(get_session(), tid, timeout=SERVER_TIMEOUT),
-                    force_refresh=refresh,
-                    is_cacheable=lambda v: "error" not in v,
-                )
-                return self._json(_format_simple_sessions(full, limit=limit))
+            if path in (
+                "/api/taixiu/sunwin", "/api/sicbo/sunwin",
+                "/api/taixiu/history", "/api/sicbo/history",
+            ):
+                game_key = "taixiu" if "taixiu" in path else "sicbo"
+                game_id = TAIXIU_TABLE_ID if game_key == "taixiu" else SICBO_TABLE_ID
+                game = REGULAR_GAMES.get(game_id, REGULAR_GAMES[100 if game_key == "taixiu" else 407])
+                # Fail closed: IDs 100/407 in the public config are game IDs,
+                # while TABLES contains only livestream websocket channels.
+                # Do not silently return 305/311 history as a substitute.
+                return self._json({
+                    "status": "error",
+                    "code": "REGULAR_GAME_HISTORY_NOT_INTEGRATED",
+                    "game": game_key,
+                    "game_id": game_id,
+                    "game_name": game["name"],
+                    "message": (
+                        "Source hiện tại chỉ có WebSocket lịch sử livestream (305/311), "
+                        "chưa có request/endpoint lịch sử của game thường đã xác minh. "
+                        "API từ chối trả dữ liệu để tránh sai mã phiên."
+                    ),
+                    "required": [
+                        "Request lịch sử thực tế khi mở đúng game",
+                        "Tên plugin/cmd hoặc endpoint lịch sử",
+                        "Mẫu response có sessionId và kết quả xúc xắc",
+                    ],
+                }, 501)
             if path == "/history":
                 tid = _parse_int_param(q, "table", 305)
                 if tid not in TABLES:
@@ -909,7 +931,9 @@ class Handler(BaseHTTPRequestHandler):
                         "/tables",
                         "/api/taixiu/sunwin",
                         "/api/sicbo/sunwin",
-                        "/history?table=305&limit=100",
+                        "/api/taixiu/history",
+                        "/api/sicbo/history",
+                        "/history?table=305&limit=100 (livestream only)",
                         "/all?limit=100",
                     ],
                 },
@@ -940,7 +964,7 @@ def _prelogin_bg():
 def serve(port: int = 8080, host: str = "0.0.0.0", prelogin: bool = False):
     httpd = ReusableHTTPServer((host, port), Handler)
     print(
-        f"API server: http://{host}:{port}  (/health, /api/taixiu/sunwin, /api/sicbo/sunwin, /tables, /history, /all)",
+        f"API server: http://{host}:{port}  (/health, /tables, /api/taixiu/history, /api/sicbo/history, /history, /all)",
         flush=True,
     )
     if prelogin and websockets is not None and USERNAME and PASSWORD:
