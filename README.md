@@ -1,143 +1,116 @@
-# Techcombank Transaction API
+# Sunwin API – Lịch sử phiên tất cả các bàn
 
-API lấy lịch sử giao dịch (LSGD) Techcombank, trả JSON đúng format:
+Công cụ đăng nhập bằng tài khoản Sunwin rồi lấy **lịch sử phiên (session history)** của mọi bàn
+(phiênId, kết quả `resultRaw`, thời gian, kết quả đã giải mã TÀI/XỈU…).
+
+## Cài đặt
+
+```bash
+pip install websockets
+```
+
+## 1. Dùng dòng lệnh
+
+```bash
+# Lấy tất cả các bàn (in JSON ra màn hình)
+python sunwin_api.py --user HuyDaiXuSunWin --pass <mật_khẩu> --all
+
+# Chỉ 1 bàn + giới hạn số phiên gần nhất
+python sunwin_api.py --user HuyDaiXuSunWin --pass <mật_khẩu> --table 305 --limit 50
+
+# Ghi ra file
+python sunwin_api.py --user HuyDaiXuSunWin --pass <mật_khẩu> --all --out history.json
+```
+
+Có thể dùng biến môi trường thay cho `--user/--pass`:
+
+```bash
+SUNWIN_USER=... SUNWIN_PASS=... python sunwin_api.py --all
+```
+
+## 2. Chạy HTTP API server
+
+```bash
+python sunwin_api.py --user HuyDaiXuSunWin --pass <mật_khẩu> --serve 8080
+```
+
+Các endpoint:
+
+| Method | Path | Mô tả |
+|---|---|---|
+| GET | `/tables` | Danh sách bàn + tableId |
+| GET | `/history?table=305&limit=200` | Lịch sử phiên của 1 bàn |
+| GET | `/all?limit=200` | Lịch sử phiên của tất cả các bàn |
+
+Ví dụ:
+
+```
+http://localhost:8080/tables
+http://localhost:8080/history?table=305&limit=100
+http://localhost:8080/all?limit=100
+```
+
+Server có cache 10 giây để tránh mở WebSocket liên tục.
+
+## 3. Dùng như module Python
+
+```python
+from sunwin_api import SunwinSession, get_history, get_all_history
+
+s = SunwinSession("HuyDaiXuSunWin", "<mật_khẩu>").login()
+data = get_all_history(s, limit=100)
+print(data["305"]["sessions"][-1])
+```
+
+## Các bàn đang hỗ trợ
+
+| tableId | Tên | Plugin |
+|---|---|---|
+| 305 | Tài Xỉu (livestream) | TaiXiuLivestreamPlugin |
+| 306 | Xóc Đĩa (livestream) | ShakeDiskLivestreamPlugin |
+| 311 | SicBo 88 (livestream) | Sicbo88Plugin |
+| 316 | Baccarat (livestream) | BaccaratLivestreamPlugin |
+| 317 | Xóc Đĩa Thủy Tinh | ShakeDiskGlassLivestreamPlugin |
+| 504 | Baccarat 8 | Baccarat8LivestreamPlugin |
+
+> Lưu ý: mỗi bàn trả tối đa 200 phiên gần nhất (server chỉ gửi tối đa 200).
+> Có bàn đang bảo trì / chưa có dữ liệu thì `sessions` sẽ rỗng (`count: 0`).
+
+## Kết quả trả về
 
 ```json
 {
-  "status": "success",
-  "message": "Thành công",
-  "transactions": [
-    {
-      "transactionID": "FT26359095190007",
-      "amount": "4000",
-      "description": "CUSTOMER CHUYEN TIEN ...",
-      "transactionDate": "25/12/2026 23:20:02",
-      "type": "OUT"
-    }
-  ]
+  "305": {
+    "tableId": 305,
+    "name": "Tài Xỉu",
+    "plugin": "TaiXiuLivestreamPlugin",
+    "currentSessionId": 2590199,
+    "count": 2,
+    "sessions": [
+      {
+        "sessionId": 2590198,
+        "resultRaw": "344",
+        "time": 1798259950558,
+        "timeStr": "2026-12-26 11:39:10",
+        "parsed": { "dice": [3, 4, 4], "sum": 11, "result": "TÀI" }
+      }
+    ]
+  }
 }
 ```
 
-Dữ liệu lấy trực tiếp từ onlinebanking.techcombank.com.vn bằng chính tài khoản của bạn
-(đăng nhập OIDC + xác nhận trên app Techcombank, sau đó gọi API giao dịch bằng Bearer token).
+`parsed`:
+- Bàn xúc xắc (Tài Xỉu / SicBo): `dice` 3 mặt, `sum`, `result` = TÀI (>=11) / XỈU (<=10)
+- Bàn Xóc Đĩa: `raw` (số/chuỗi kết quả server trả)
+- Baccarat: `raw` (dạng `PLAYER_CARDS-BANKER_CARDS`)
 
-## 1. Cài đặt và chạy
+## Ghi chú kỹ thuật
 
-```bash
-pip install -r requirements.txt
-python main.py            # mặc định cổng 8000, hoặc đặt biến PORT
-```
-
-Mở http://localhost:8000/docs để xem Swagger UI.
-
-Biến môi trường (tuỳ chọn):
-
-| Biến | Ý nghĩa |
-|---|---|
-| `PORT` | Cổng chạy service (mặc định 8000) |
-| `API_KEY` | Nếu đặt, mọi request `/api/*` phải gửi header `X-API-Key: <giá trị>` |
-| `TCB_DATA_DIR` | Thư mục lưu `tokens.json` (mặc định `./data`) |
-
-## 2. Đăng nhập / lấy token
-
-### Cách A — đăng nhập qua API (cần xác nhận trên app Techcombank)
-
-```bash
-# Bắt đầu đăng nhập
-curl -X POST http://localhost:8000/api/login/start \
-  -H "Content-Type: application/json" \
-  -d '{"username":"TÊN_ĐĂNG_NHẬP","password":"MẬT_KHẨU"}'
-# -> {"status":"pending","loginId":"...","message":"..."}
-
-# Mở app Techcombank trên điện thoại, bấm xác nhận yêu cầu đăng nhập
-# Kiểm tra trạng thái:
-curl http://localhost:8000/api/login/status/<loginId>
-# -> {"status":"success","message":"Đăng nhập thành công","name":"..."}
-```
-
-Có thể dùng bản chặn (chờ tối đa `poll_timeout` giây, mặc định 180):
-
-```bash
-curl -X POST http://localhost:8000/api/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"...","password":"...","poll_timeout":180}'
-```
-
-Token được lưu vào `data/tokens.json` và tự refresh khi hết hạn.
-
-### Cách B — dán access_token lấy từ trình duyệt (không cần OOB)
-
-1. Đăng nhập https://onlinebanking.techcombank.com.vn
-2. F12 → Console, chạy: `copy(sessionStorage.getItem('access_token'))`
-3. Gửi vào API:
-
-```bash
-curl -X POST http://localhost:8000/api/token \
-  -H "Content-Type: application/json" \
-  -d '{"accessToken":"<token vừa copy>"}'
-```
-
-Token này sống ngắn (~15 phút). Hết hạn thì lấy lại token mới hoặc dùng cách A (có refresh token).
-
-## 3. Gọi API
-
-### Danh sách tài khoản
-
-```bash
-curl http://localhost:8000/api/accounts
-```
-
-```json
-{"status":"success","message":"Thành công","accounts":[
-  {"id":"<arrangementId>","accountNumber":"1907...","name":"...","currency":"VND","balance":...}
-]}
-```
-
-### Lịch sử giao dịch
-
-```bash
-curl "http://localhost:8000/api/transactions?account=1907xxxxxxx&from=2026-12-25&to=2026-12-25&size=100"
-```
-
-hoặc POST:
-
-```bash
-curl -X POST http://localhost:8000/api/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"account":"1907xxxxxxx","fromDate":"2026-12-25","toDate":"2026-12-25","size":100}'
-```
-
-Tham số:
-
-| Tham số | Ý nghĩa |
-|---|---|
-| `account` | Số tài khoản (bỏ trống = lấy tất cả tài khoản) |
-| `from` / `to` | `YYYY-MM-DD`, mặc định 7 ngày gần nhất tính tới hôm nay |
-| `size` | Số giao dịch tối đa (mặc định 100, tối đa 1000) |
-| `name` | Tên phiên token (nếu lưu nhiều tài khoản) |
-
-Kết quả đúng format mẫu, sắp xếp mới nhất trước.
-
-Lỗi trả về:
-
-```json
-{"status":"error","message":"Token hết hạn hoặc không hợp lệ"}
-```
-
-## 4. Deploy Render
-
-- Build command: `pip install -r requirements.txt`
-- Start command: `python main.py` (hoặc `uvicorn main:app --host 0.0.0.0 --port $PORT`)
-- Filesystem Render free là tạm thời → `data/tokens.json` mất khi restart/redeploy.
-  Nếu muốn giữ token lâu dài: gắn Render Disk mount vào `/data`, đặt `TCB_DATA_DIR=/data`,
-  và nên đặt thêm `API_KEY` để không ai gọi bừa.
-
-## 5. Lưu ý
-
-- Nếu `/api/login` báo `chưa đăng ký thiết bị` (Techcombank trả trang `login.notregisterdevice`)
-  thì dùng **Cách B**: đăng nhập bằng trình duyệt, copy `access_token` trong sessionStorage
-  rồi gửi qua `POST /api/token` — cách này không phụ thuộc bước xác nhận OOB.
-- Cần tài khoản Techcombank đang dùng Internet Banking và app để xác nhận đăng nhập.
-- Techcombank có thể đổi luồng đăng nhập / endpoint bất cứ lúc nào; phần đổi token nằm trong
-  `main.py` (hàm `login`, `refresh`), phần gọi API nằm ở `get_arrangements` / `get_transactions`.
-- Token chỉ dùng cho tài khoản của chính bạn; không chia sẻ service công khai khi chưa đặt `API_KEY`.
+- Đăng nhập: `POST https://api.azhkthg1.net/id` với `command: loginHash`,
+  `hash = md5(username + password + platformId + deviceId + HSK)` (HSK mặc định `domaytimduocday`),
+  `platformId = 2`, `brand = sun.win`.
+- Kết nối WS: `wss://.../websocket?token=<wsToken>` → gửi gói login
+  `[1,"Livestream",user,pass,{info,signature,pid:4,subi:true}]`
+  → gửi subscribe `[6,"Livestream","<Plugin>",{"cmd":1950}]`
+  → server trả về state có `htr` (lịch sử phiên) + `sessionId` hiện tại.
+- Token hết hạn sau ~58 phút, code tự đăng nhập lại khi hết hạn.
